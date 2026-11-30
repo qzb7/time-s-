@@ -130,12 +130,12 @@ def test_sp500(a,root,archive,plan):
     availability=np.column_stack([bank["available"],bank["table_available"]]).astype(bool)
     eligible=[np.flatnonzero(availability[:,i]) for i in range(4)]
     all_variants=[("internal",0),*((c,k) for c,ks in plan.items() for k in ks)]
-    full_history=bool(a.internal_full_history) or a.internal_history>=8192
     by_k=defaultdict(list)
     for c,ks in plan.items():
         for k in ks:
             by_k[k].append(c)
     selected=cfg["records"][:a.stock_limit]
+    internal_history=256 if a.internal_full_history else a.internal_history
     progress=a.output_dir/"per_stock_progress"
     progress.mkdir(exist_ok=True)
     all_rows=[]
@@ -187,21 +187,23 @@ def test_sp500(a,root,archive,plan):
                         break
                     j=min(j,cap)
                     cc=cuts[i:j]; b=len(cc)
-                    # The internal baseline only sees the most recent
-                    # --internal-history points (left-padded to 8192 as before),
-                    # which degrades it without touching the exogenous path.
-                    x,xm=contexts(v,mask,cc,a.internal_history)
+                    # External path is untouched: the frozen 256-point window
+                    # feeds the encoder, the TS query encoder and the output-head
+                    # scaler, exactly as in the original implementation.
+                    x,xm=contexts(v,mask,cc,256)
                     z,loc,s=m.hidden(x,xm,h)
+                    if internal_history<256:
+                        # Internal baseline: only its encoder hidden state sees the
+                        # shorter window. loc/scale stay those of the 256-point
+                        # pass, so the exogenous forecasts cannot drift.
+                        xs,xms=contexts(v,mask,cc,internal_history)
+                        zi,_,_=m.hidden(xs,xms,h)
+                    else:
+                        zi=z
                     ix=cc[:,None]+np.arange(h); y,ym=v[ix],mask[ix]
-                    scorers["internal",0].update(m.decode(z,loc,s,h),y,ym,True)
-                    if full_history:
-                        x,xm=contexts(v,mask,cc,8192)
-                        z,loc,s=m.hidden(x,xm,h)
+                    scorers["internal",0].update(m.decode(zi,loc,s,h),y,ym,True)
                     qr,q3=orig.modalities(cc)
                     qr.append(m.embed_ts(x,xm,4))
-                    if full_history:
-                        # TS retrieval queries keep the original 256-point window.
-                        qr[-1]=m.embed_ts(*contexts(v,mask,cc,256),4)
                     ti=np.array([tableid.get(int(c),-1) for c in cc]);tg=ti>=0
                     tab=np.zeros((b,t["raw"].shape[-1]),np.float32)
                     tab[tg]=t["raw"][ti[tg]]
@@ -311,10 +313,10 @@ def main():
     p.add_argument("--stock-limit",type=int)
     p.add_argument("--limit-queries",type=int)
     p.add_argument("--internal-history",type=int,default=256,
-                   help="History length in points for the internal (no-retrieval) baseline "
-                        "and the TS query encoder (default: 256); exogenous retrieval keeps full history")
+                   help="History length in points for the internal (no-retrieval) encoder "
+                        "(default: 256); retrieval, TS query and scaler keep the original 256-point window")
     p.add_argument("--internal-full-history",action="store_true",
-                   help="Feed the internal baseline the full 8192-point context (original behaviour)")
+                   help="Feed the internal baseline the same input as the original implementation")
     p.add_argument("--output-dir",required=True,type=Path)
     p.add_argument("--resume",action="store_true")
     a=p.parse_args()
